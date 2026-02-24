@@ -1,100 +1,185 @@
-// Create a MutationObserver instance
-const observer = new MutationObserver(updateButtonPosition);
+const convertBtn = document.getElementById('convertBtn');
+const urlInput = document.getElementById('url');
+const outputEl = document.getElementById('output');
+const outputSection = document.getElementById('outputSection');
+const errorEl = document.getElementById('error');
+const previewEl = document.getElementById('preview');
+const toastEl = document.getElementById('toast');
 
-// Start observing the textarea for attribute changes
-observer.observe(document.getElementById('output'), { attributes: true });
-
-function updateButtonPosition() {
-    const output = document.getElementById('output');
-    const button = document.getElementById('copyButton');
-
-    // Update the button's position
-    button.style.top = (output.offsetTop + 10) + 'px';
-    button.style.right = (output.offsetParent.offsetWidth - output.offsetWidth - output.offsetLeft + 10) + 'px';
-}
+// Allow pressing Enter in the input to trigger convert
+urlInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') getComments();
+});
 
 async function getComments() {
-    // Get the URL from the input field
-    const url = document.getElementById('url').value + '.json';
+    const rawUrl = urlInput.value.trim();
 
-    // Fetch the JSON data from the Reddit post
-    const response = await fetch(url);
-    const data = await response.json();
-
-    // Extract original post data
-    const postData = data[0].data.children[0].data;
-    const postTitle = postData.title;
-    const postAuthor = postData.author;
-    const postScore = postData.score;
-    const postUrl = postData.url;
-    const postSelftext = postData.selftext || '';
-    const postSubreddit = postData.subreddit_name_prefixed;
-
-    // Build markdown for original post
-    let markdownOutput = `# ${postTitle}\n\n`;
-    markdownOutput += `**${postSubreddit}** | Posted by **u/${postAuthor}** | Score: ${postScore}\n\n`;
-
-    // Include post body if it's a self/text post
-    if (postSelftext) {
-        markdownOutput += `${postSelftext}\n\n`;
-    // If it's a link post, include the link
-    } else if (postUrl && !postUrl.startsWith('https://www.reddit.com/r/')) {
-        markdownOutput += `Link: ${postUrl}\n\n`;
+    // Validate URL
+    if (!rawUrl || !rawUrl.includes('reddit.com/')) {
+        showError('Please enter a valid Reddit post URL.');
+        return;
     }
 
-    markdownOutput += `---\n\n## Comments\n\n`;
+    // Clean trailing slash and remove query params, then append .json
+    const cleanUrl = rawUrl.replace(/\/?(\?.*)?$/, '') + '.json';
 
-    // Get the list of comments
+    hideError();
+    setLoading(true);
+
+    try {
+        const response = await fetch(cleanUrl);
+        if (!response.ok) throw new Error(`Reddit returned ${response.status}`);
+        const data = await response.json();
+
+        if (!Array.isArray(data) || data.length < 2) {
+            throw new Error('Unexpected response format. Is this a valid Reddit post URL?');
+        }
+
+        const markdown = buildMarkdown(data);
+        outputEl.value = markdown;
+        renderPreview(markdown);
+        outputSection.hidden = false;
+    } catch (err) {
+        showError(err.message || 'Something went wrong. Check the URL and try again.');
+        outputSection.hidden = true;
+    } finally {
+        setLoading(false);
+    }
+}
+
+function buildMarkdown(data) {
+    const post = data[0].data.children[0].data;
+    let md = `# ${post.title}\n\n`;
+    md += `**${post.subreddit_name_prefixed}** | Posted by **u/${post.author}** | Score: ${post.score}\n\n`;
+
+    if (post.selftext) {
+        md += `${post.selftext}\n\n`;
+    } else if (post.url && !post.url.startsWith('https://www.reddit.com/r/')) {
+        md += `Link: ${post.url}\n\n`;
+    }
+
+    md += `---\n\n## Comments\n\n`;
+
     const comments = data[1].data.children;
+    for (const comment of comments) {
+        md += parseComment(comment, 0);
+    }
 
-    // Recursive function to handle nested comments
-    function parseComment(comment) {
-        if (comment.kind === 't1') {  // t1 signifies a comment
-            const author = comment.data.author;
-            const body = comment.data.body;
+    return md;
+}
 
-            // Convert to Markdown (here, we're just adding bold formatting to the author name)
-            markdownOutput += `**${author}** : ${body}\n\n`;
+function parseComment(comment, depth) {
+    if (comment.kind !== 't1') return '';
 
-            // Check for replies to the comment
-            if ('replies' in comment.data && comment.data.replies !== '') {
-                for (let reply of comment.data.replies.data.children) {
-                    parseComment(reply);
-                }
-            }
+    const indent = '> '.repeat(depth);
+    const { author, body } = comment.data;
+    let md = `${indent}**${author}** : ${body}\n\n`;
+
+    if (comment.data.replies && comment.data.replies !== '') {
+        for (const reply of comment.data.replies.data.children) {
+            md += parseComment(reply, depth + 1);
         }
     }
 
-    // Loop through the comments
-    for (let comment of comments) {
-        parseComment(comment);
-    }
-
-    // Output the comments in the textarea
-    document.getElementById('output').value = markdownOutput;
+    return md;
 }
 
-function copyToClipboard() {
-    // Select the text
-    document.getElementById('output').select();
-    // Execute the "copy" command
-    document.execCommand('copy');
-    // Show tooltip
-    var tooltip = document.createElement("span");
-    tooltip.innerText = "Copied to clipboard";
-    tooltip.style.position = "absolute";
-    tooltip.style.top = "10px";
-    tooltip.style.right = "40px";
-    tooltip.style.backgroundColor = "#50fa7b";
-    tooltip.style.color = "#282a36";
-    tooltip.style.padding = "5px";
-    tooltip.style.borderRadius = "5px";
-    tooltip.style.transition = "opacity 0.3s";
-    document.getElementById('container').appendChild(tooltip);
-    setTimeout(function() {
-        tooltip.style.opacity = "0";
+// --- Tab switching ---
+
+function switchTab(tab) {
+    document.querySelectorAll('.tab').forEach(t => {
+        t.classList.toggle('active', t.dataset.tab === tab);
+    });
+    document.querySelectorAll('.tab-content').forEach(el => {
+        el.hidden = el.dataset.tab !== tab;
+    });
+}
+
+// --- Markdown preview (lightweight, no dependencies) ---
+
+function renderPreview(md) {
+    let html = md
+        // Code blocks (must come before inline code)
+        .replace(/```(\w*)\n([\s\S]*?)```/g, '<pre><code>$2</code></pre>')
+        // Headings
+        .replace(/^### (.+)$/gm, '<h3>$1</h3>')
+        .replace(/^## (.+)$/gm, '<h2>$1</h2>')
+        .replace(/^# (.+)$/gm, '<h1>$1</h1>')
+        // Horizontal rules
+        .replace(/^---$/gm, '<hr>')
+        // Bold
+        .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+        // Italic
+        .replace(/\*(.+?)\*/g, '<em>$1</em>')
+        // Inline code
+        .replace(/`([^`]+)`/g, '<code>$1</code>')
+        // Links
+        .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
+        // Blockquotes
+        .replace(/^((?:> )+)(.*)$/gm, (_, quotes, text) => {
+            const level = (quotes.match(/> /g) || []).length;
+            return '<blockquote>'.repeat(level) + text + '</blockquote>'.repeat(level);
+        })
+        // Paragraphs (double newline)
+        .replace(/\n{2,}/g, '</p><p>')
+        // Single newlines inside paragraphs
+        .replace(/\n/g, '<br>');
+
+    previewEl.innerHTML = '<p>' + html + '</p>';
+}
+
+// --- Copy ---
+
+async function copyToClipboard() {
+    const text = outputEl.value;
+    if (!text) return;
+
+    try {
+        await navigator.clipboard.writeText(text);
+    } catch {
+        // Fallback for older browsers
+        outputEl.select();
+        document.execCommand('copy');
+    }
+
+    // Button feedback
+    const btn = document.querySelector('.copy-btn');
+    btn.classList.add('copied');
+    btn.querySelector('span').textContent = 'Copied!';
+    setTimeout(() => {
+        btn.classList.remove('copied');
+        btn.querySelector('span').textContent = 'Copy';
     }, 2000);
-    setTimeout(function() {
-        document.getElementById('container').removeChild(tooltip);
-    }, 3000);
+
+    // Toast
+    showToast();
+}
+
+function showToast() {
+    toastEl.hidden = false;
+    // Force reflow so the transition plays
+    void toastEl.offsetWidth;
+    toastEl.classList.add('show');
+    setTimeout(() => {
+        toastEl.classList.remove('show');
+        setTimeout(() => { toastEl.hidden = true; }, 300);
+    }, 1800);
+}
+
+// --- Loading state ---
+
+function setLoading(on) {
+    convertBtn.disabled = on;
+    convertBtn.classList.toggle('loading', on);
+}
+
+// --- Error handling ---
+
+function showError(msg) {
+    errorEl.textContent = msg;
+    errorEl.hidden = false;
+}
+
+function hideError() {
+    errorEl.hidden = true;
 }
